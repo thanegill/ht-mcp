@@ -52,6 +52,14 @@ pub struct CloseSessionArgs {
     pub session_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ResizeSessionArgs {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
 // Schema generation functions
 pub fn create_session_schema() -> Value {
     let default_command = if cfg!(windows) {
@@ -146,6 +154,32 @@ pub fn close_session_schema() -> Value {
             }
         },
         "required": ["sessionId"],
+        "additionalProperties": false
+    })
+}
+
+pub fn resize_session_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sessionId": {
+                "type": "string",
+                "description": "HT session ID"
+            },
+            "cols": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
+                "description": "New terminal width in columns"
+            },
+            "rows": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
+                "description": "New terminal height in rows"
+            }
+        },
+        "required": ["sessionId", "cols", "rows"],
         "additionalProperties": false
     })
 }

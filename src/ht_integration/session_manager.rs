@@ -50,6 +50,7 @@ impl SessionManager {
         let (output_tx, mut output_rx) = mpsc::channel::<Vec<u8>>(1024);
         let (command_tx, mut command_rx) = mpsc::channel::<SessionCommand>(1024);
         let (clients_tx, mut clients_rx) = mpsc::channel(1);
+        let (resize_tx, resize_rx) = mpsc::channel::<Winsize>(1024);
 
         // Create a platform-agnostic terminal size
         // Using a helper function to maintain a clean interface
@@ -88,7 +89,7 @@ impl SessionManager {
         // Start PTY process
         let command_str = command.join(" ");
         let _pty_handle = tokio::spawn(async move {
-            match pty::spawn(command_str, size, input_rx, output_tx) {
+            match pty::spawn(command_str, size, input_rx, resize_rx, output_tx) {
                 Ok(future) => {
                     if let Err(e) = future.await {
                         error!("PTY execution error: {}", e);
@@ -137,6 +138,14 @@ impl SessionManager {
                             }
                             Some(SessionCommand::Resize(cols, rows)) => {
                                 session.resize(cols, rows);
+
+                                // Also resize the PTY so the running program is
+                                // notified (SIGWINCH) and reflows, not just ht's
+                                // in-memory screen model.
+                                let winsize = create_winsize(cols as u16, rows as u16);
+                                if let Err(e) = resize_tx.send(winsize).await {
+                                    error!("Failed to resize PTY for session {}: {}", session_id_clone, e);
+                                }
                             }
                             None => {
                                 info!("Command channel closed for session {}", session_id_clone);
@@ -309,6 +318,32 @@ impl SessionManager {
             "command": args.command,
             "sessionId": args.session_id,
             "output": snapshot_result["snapshot"]
+        }))
+    }
+
+    pub async fn resize_session(&mut self, args: ResizeSessionArgs) -> Result<serde_json::Value> {
+        let session = self
+            .sessions
+            .get(&args.session_id)
+            .ok_or_else(|| HtMcpError::SessionNotFound(args.session_id.clone()))?;
+
+        session
+            .command_tx
+            .send(SessionCommand::Resize(args.cols as usize, args.rows as usize))
+            .await
+            .map_err(|e| HtMcpError::Internal(format!("Failed to resize session: {}", e)))?;
+
+        info!(
+            "Resized session {} to {}x{}",
+            args.session_id, args.cols, args.rows
+        );
+
+        Ok(serde_json::json!({
+            "success": true,
+            "message": format!("Session {} resized to {}x{}", args.session_id, args.cols, args.rows),
+            "sessionId": args.session_id,
+            "cols": args.cols,
+            "rows": args.rows
         }))
     }
 

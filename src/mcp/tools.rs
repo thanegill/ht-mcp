@@ -32,5 +32,10 @@ pub fn get_tool_definitions() -> Vec<serde_json::Value> {
             "description": "Close an HT session",
             "inputSchema": close_session_schema()
         }),
+        serde_json::json!({
+            "name": "ht_resize_session",
+            "description": "Resize an HT session's terminal (live), notifying the running program via SIGWINCH",
+            "inputSchema": resize_session_schema()
+        }),
     ]
 }
