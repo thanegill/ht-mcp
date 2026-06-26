@@ -102,6 +102,13 @@ impl HtMcpServer {
                 })?;
                 session_manager.resize_session(args).await
             }
+            "ht_send_mouse" => {
+                let args: crate::mcp::types::SendMouseArgs = serde_json::from_value(arguments)
+                    .map_err(|e| {
+                    HtMcpError::InvalidRequest(format!("Invalid arguments: {}", e))
+                })?;
+                session_manager.send_mouse(args).await
+            }
             _ => Err(HtMcpError::InvalidRequest(format!(
                 "Unknown tool: {}",
                 tool_name
