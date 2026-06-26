@@ -83,8 +83,24 @@ See [docs/INSTALLATION.md](docs/INSTALLATION.md) for detailed installation optio
 | `ht_execute_command` | Execute command and get output | `sessionId`, `command` |
 | `ht_list_sessions` | List all active sessions | None |
 | `ht_close_session` | Close terminal session | `sessionId` |
+| `ht_resize_session` | Resize the terminal live (SIGWINCH) | `sessionId`, `cols`, `rows` |
+| `ht_send_mouse` | Send a mouse event to the session | `sessionId`, `action`, `x?`, `y?`, `button?`, `direction?`, `count?`, `shift?`, `alt?`, `ctrl?` |
 
 > **Note**: Parameters use camelCase (e.g., `sessionId`, `enableWebServer`) for MCP compatibility.
+
+### Mouse input (`ht_send_mouse`)
+
+`action` is one of `move`, `down`, `up`, `click`, `dblclick`, or `wheel`. Coordinates
+`x`/`y` are **0-based** terminal cells and are required for `move`/`click`/`dblclick`;
+`down`/`up`/`wheel` reuse the session's current pointer position when omitted (a
+Playwright-style stateful pointer). `button` is `left` (default), `middle`, or `right`;
+for `wheel` use `direction` (`up`/`down`) and optional `count`. `shift`/`alt`/`ctrl` add
+modifiers.
+
+The running program must have **mouse reporting enabled** for events to have any effect
+(e.g. `vim` with `:set mouse=a`, `htop`, `lazygit`, `fzf`). ht detects the application's
+requested mouse mode from its output and encodes events in the matching format (SGR or
+legacy X10); if no program has enabled mouse reporting, the event is ignored.
 
 ## Configuration
 

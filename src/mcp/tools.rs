@@ -37,5 +37,10 @@ pub fn get_tool_definitions() -> Vec<serde_json::Value> {
             "description": "Resize an HT session's terminal (live), notifying the running program via SIGWINCH",
             "inputSchema": resize_session_schema()
         }),
+        serde_json::json!({
+            "name": "ht_send_mouse",
+            "description": "Send a mouse event (move/down/up/click/dblclick/wheel) to an HT session at a 0-based (x,y) cell. Requires the running program to have mouse reporting enabled (e.g. vim ':set mouse=a', htop, lazygit).",
+            "inputSchema": send_mouse_schema()
+        }),
     ]
 }

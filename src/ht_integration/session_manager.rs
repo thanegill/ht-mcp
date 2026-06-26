@@ -7,7 +7,21 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+use ht_core::command::{MouseButton, MouseModifiers};
+
+/// High-level mouse action requested by the `ht_send_mouse` tool. Expanded into
+/// low-level wire events by the session event loop, which holds the pointer state.
+#[derive(Debug, Clone, Copy)]
+pub enum MouseActionKind {
+    Move,
+    Down,
+    Up,
+    Click,
+    DblClick,
+    Wheel,
+}
 
 // Enhanced command type that supports responses
 #[derive(Debug)]
@@ -15,6 +29,17 @@ pub enum SessionCommand {
     Input(Vec<ht_core::command::InputSeq>),
     Snapshot(oneshot::Sender<String>),
     Resize(usize, usize),
+    Mouse {
+        action: MouseActionKind,
+        /// 0-based column; `None` reuses the current pointer position.
+        col: Option<u16>,
+        /// 0-based row; `None` reuses the current pointer position.
+        row: Option<u16>,
+        button: MouseButton,
+        modifiers: MouseModifiers,
+        /// Number of wheel notches (wheel only).
+        count: u16,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +132,11 @@ impl SessionManager {
             let mut session = Session::new(cols, rows);
             let mut serving = true;
 
+            // Playwright-style stateful mouse pointer for this session.
+            let mut ptr_col: u16 = 0;
+            let mut ptr_row: u16 = 0;
+            let mut button_down: Option<MouseButton> = None;
+
             loop {
                 tokio::select! {
                     // Handle output from PTY
@@ -145,6 +175,77 @@ impl SessionManager {
                                 let winsize = create_winsize(cols as u16, rows as u16);
                                 if let Err(e) = resize_tx.send(winsize).await {
                                     error!("Failed to resize PTY for session {}: {}", session_id_clone, e);
+                                }
+                            }
+                            Some(SessionCommand::Mouse { action, col, row, button, modifiers, count }) => {
+                                use ht_core::command::{encode_mouse, MouseAction, MouseEvent, MouseTracking};
+
+                                // Resolve coordinates against the stateful pointer.
+                                let col = col.unwrap_or(ptr_col);
+                                let row = row.unwrap_or(ptr_row);
+                                ptr_col = col;
+                                ptr_row = row;
+
+                                if !session.mouse_reporting_enabled() {
+                                    // Pointer state still tracks; nothing is emitted because the
+                                    // app would misread the bytes as keystrokes.
+                                    warn!(
+                                        "Mouse event ignored for session {}: application has not enabled mouse reporting",
+                                        session_id_clone
+                                    );
+                                } else {
+                                    let tracking = session.mouse_tracking();
+                                    let encoding = session.mouse_encoding();
+                                    let mut events: Vec<MouseEvent> = Vec::new();
+                                    let press = |b| MouseEvent { col, row, button: b, action: MouseAction::Press, modifiers };
+                                    let release = |b| MouseEvent { col, row, button: b, action: MouseAction::Release, modifiers };
+
+                                    match action {
+                                        MouseActionKind::Move => {
+                                            if let Some(b) = button_down {
+                                                if matches!(tracking, MouseTracking::ButtonEvent | MouseTracking::AnyEvent) {
+                                                    events.push(MouseEvent { col, row, button: b, action: MouseAction::Drag, modifiers });
+                                                }
+                                            } else if tracking == MouseTracking::AnyEvent {
+                                                events.push(MouseEvent { col, row, button, action: MouseAction::Motion, modifiers });
+                                            }
+                                        }
+                                        MouseActionKind::Down => {
+                                            button_down = Some(button);
+                                            events.push(press(button));
+                                        }
+                                        MouseActionKind::Up => {
+                                            events.push(release(button));
+                                            button_down = None;
+                                        }
+                                        MouseActionKind::Click => {
+                                            events.push(press(button));
+                                            events.push(release(button));
+                                            button_down = None;
+                                        }
+                                        MouseActionKind::DblClick => {
+                                            for _ in 0..2 {
+                                                events.push(press(button));
+                                                events.push(release(button));
+                                            }
+                                            button_down = None;
+                                        }
+                                        MouseActionKind::Wheel => {
+                                            for _ in 0..count.max(1) {
+                                                events.push(press(button));
+                                            }
+                                        }
+                                    }
+
+                                    let mut bytes = Vec::new();
+                                    for ev in &events {
+                                        bytes.extend_from_slice(&encode_mouse(ev, encoding));
+                                    }
+                                    if !bytes.is_empty() {
+                                        if let Err(e) = input_tx.send(bytes).await {
+                                            error!("Failed to send mouse input to PTY: {}", e);
+                                        }
+                                    }
                                 }
                             }
                             None => {
@@ -344,6 +445,97 @@ impl SessionManager {
             "sessionId": args.session_id,
             "cols": args.cols,
             "rows": args.rows
+        }))
+    }
+
+    pub async fn send_mouse(&mut self, args: SendMouseArgs) -> Result<serde_json::Value> {
+        let session = self
+            .sessions
+            .get(&args.session_id)
+            .ok_or_else(|| HtMcpError::SessionNotFound(args.session_id.clone()))?;
+
+        let action = match args.action.as_str() {
+            "move" => MouseActionKind::Move,
+            "down" => MouseActionKind::Down,
+            "up" => MouseActionKind::Up,
+            "click" => MouseActionKind::Click,
+            "dblclick" | "doubleclick" => MouseActionKind::DblClick,
+            "wheel" => MouseActionKind::Wheel,
+            other => {
+                return Err(HtMcpError::InvalidRequest(format!(
+                    "Invalid mouse action '{}' (expected move|down|up|click|dblclick|wheel)",
+                    other
+                )))
+            }
+        };
+
+        // Coordinates are required for actions that target a specific cell.
+        if matches!(
+            action,
+            MouseActionKind::Move | MouseActionKind::Click | MouseActionKind::DblClick
+        ) && (args.x.is_none() || args.y.is_none())
+        {
+            return Err(HtMcpError::InvalidRequest(format!(
+                "Mouse action '{}' requires x and y",
+                args.action
+            )));
+        }
+
+        let button = if matches!(action, MouseActionKind::Wheel) {
+            match args.direction.as_deref() {
+                Some("up") => MouseButton::WheelUp,
+                Some("down") | None => MouseButton::WheelDown,
+                Some(other) => {
+                    return Err(HtMcpError::InvalidRequest(format!(
+                        "Invalid wheel direction '{}' (expected up|down)",
+                        other
+                    )))
+                }
+            }
+        } else {
+            match args.button.as_deref().unwrap_or("left") {
+                "left" => MouseButton::Left,
+                "middle" => MouseButton::Middle,
+                "right" => MouseButton::Right,
+                other => {
+                    return Err(HtMcpError::InvalidRequest(format!(
+                        "Invalid mouse button '{}' (expected left|middle|right)",
+                        other
+                    )))
+                }
+            }
+        };
+
+        let modifiers = MouseModifiers {
+            shift: args.shift.unwrap_or(false),
+            alt: args.alt.unwrap_or(false),
+            ctrl: args.ctrl.unwrap_or(false),
+        };
+        let count = args.count.unwrap_or(1).max(1);
+
+        session
+            .command_tx
+            .send(SessionCommand::Mouse {
+                action,
+                col: args.x,
+                row: args.y,
+                button,
+                modifiers,
+                count,
+            })
+            .await
+            .map_err(|e| HtMcpError::Internal(format!("Failed to send mouse event: {}", e)))?;
+
+        info!(
+            "Sent mouse {} to session {} at ({:?},{:?})",
+            args.action, args.session_id, args.x, args.y
+        );
+
+        Ok(serde_json::json!({
+            "success": true,
+            "message": format!("Mouse {} sent to session {}", args.action, args.session_id),
+            "sessionId": args.session_id,
+            "action": args.action
         }))
     }
 
@@ -746,5 +938,70 @@ Co-Authored-By: Memex <noreply@memex.tech>"#;
         } else {
             panic!("Expected Standard InputSeq for git commit");
         }
+    }
+}
+
+#[cfg(test)]
+mod mouse_live_tests {
+    use super::*;
+
+    /// End-to-end proof that a mouse event is encoded to the format the
+    /// application asked for and delivered through the PTY. The child enables
+    /// SGR mouse reporting and runs `cat -v` in raw mode, so any bytes ht sends
+    /// back are rendered visibly (ESC as `^[`) and observable via a snapshot.
+    #[tokio::test]
+    async fn click_bytes_reach_the_application() {
+        let mut mgr = SessionManager::new();
+
+        let create = mgr
+            .create_session(CreateSessionArgs {
+                command: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "stty raw -echo; printf '\\033[?1000;1006h'; cat -v".into(),
+                ]),
+                enable_web_server: Some(false),
+            })
+            .await
+            .expect("create session");
+        let session_id = create["sessionId"].as_str().unwrap().to_string();
+
+        // Let the child emit the mouse-enable sequence so ht detects the mode.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        // Left click at 0-based (5, 3) -> SGR press/release at 1-based (6, 4).
+        mgr.send_mouse(SendMouseArgs {
+            session_id: session_id.clone(),
+            action: "click".into(),
+            x: Some(5),
+            y: Some(3),
+            button: None,
+            direction: None,
+            count: None,
+            shift: None,
+            alt: None,
+            ctrl: None,
+        })
+        .await
+        .expect("send mouse");
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let snap = mgr
+            .take_snapshot(TakeSnapshotArgs {
+                session_id: session_id.clone(),
+            })
+            .await
+            .expect("snapshot");
+        let text = snap["snapshot"].as_str().unwrap().to_string();
+
+        let _ = mgr.close_session(CloseSessionArgs { session_id }).await;
+
+        // `cat -v` renders ESC as `^[`, so the SGR press (`M`) and release (`m`)
+        // appear literally in the rendered screen.
+        assert!(
+            text.contains("[<0;6;4M") && text.contains("[<0;6;4m"),
+            "application did not receive the encoded mouse click; snapshot was:\n{text}"
+        );
     }
 }
